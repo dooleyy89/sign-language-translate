@@ -4,6 +4,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+# define MLP class
 class MLP(nn.Module):
     def __init__(self, input_size, num_classes):
         super().__init__()
@@ -27,24 +28,29 @@ class MLP(nn.Module):
 
         return x
 
+# load the trained model from .pth file
 checkpoint = torch.load(
     "asl_model.pth",
     map_location = "cpu",
     weights_only = True
 )
 
+# load class names
 classes = checkpoint["classes"]
 
+# create new mlp using trained model
 model = MLP(
     input_size=checkpoint["input_size"],
     num_classes=len(classes)
 )
 
+# load parameters, w & b
 model.load_state_dict(checkpoint["model_state_dict"])
-model.eval()
+model.eval() # set to eval mode
 
 
 try:
+    # prepare data file to receive more data
     with open(data.data_dir, "a", newline="") as file:
         writer = csv.writer(file)
 
