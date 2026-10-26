@@ -2,8 +2,9 @@ import mediapipe as mp
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
-model_path = './models'
+model_path = './models/holistic_landmarker.task'
 
+# mediapipe configurations
 BaseOptions = mp.tasks.BaseOptions
 HolisticLandmarker = mp.tasks.vision.HolisticLandmarker
 HolisticLandmarkerOptions = mp.tasks.vision.HolisticLandmarkerOptions
