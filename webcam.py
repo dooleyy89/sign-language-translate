@@ -200,7 +200,7 @@ try:
                             lm.z - wrist_z
                         ])
 
-                    row = flat_landmarks + ["F"]
+                    row = flat_landmarks + ["G"]
 
                     # save row to csv
                     writer.writerow(row)
