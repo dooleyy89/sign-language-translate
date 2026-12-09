@@ -1,216 +1,316 @@
-import cv2, time, hand_lm, csv, data # computer vision and time library, and hand_lm file
+import cv2, time, holistic_lm, body_feats # computer vision and time library, and holistic file
 import mediapipe as mp
 import numpy as np
 import torch
 import torch.nn as nn
+from pathlib import Path
+from collections import deque
 
-# define MLP class
-class MLP(nn.Module):
-    def __init__(self, input_size, num_classes):
+class LSTM(nn.Module):
+    def __init__(self, input_size, hidden_size, num_classes):
         super().__init__()
 
-        self.fc1 = nn.Linear(input_size, 128)
-        self.relu1 = nn.ReLU()
+        self.lstm = nn.LSTM(
+            input_size=input_size,
+            hidden_size=hidden_size,
+            num_layers=2,
+            batch_first=True,
+            dropout=0.2
+        )
 
-        self.fc2 = nn.Linear(128, 64)
-        self.relu2 = nn.ReLU()
-
-        self.fc3 = nn.Linear(64, num_classes)
+        self.fc = nn.Linear(hidden_size, num_classes)
 
     def forward(self, x):
-        x = self.fc1(x)
-        x = self.relu1(x)
+        output, (hidden, cell) = self.lstm(x)
+        last_output = output[:,-1,:]
+        output = self.fc(last_output)
+        return output
 
-        x = self.fc2(x)
-        x = self.relu2(x)
-
-        x = self.fc3(x)
-
-        return x
-
-# load the trained model from .pth file
 checkpoint = torch.load(
-    "asl_model.pth",
-    map_location = "cpu",
-    weights_only = True
+    "asl_lstm.pth",
+    map_location="cpu",
+    weights_only=True
 )
 
-# load class names
 classes = checkpoint["classes"]
 
-# create new mlp using trained model
-model = MLP(
+model = LSTM(
     input_size=checkpoint["input_size"],
+    hidden_size=checkpoint["hidden_size"],
     num_classes=len(classes)
 )
 
-# load parameters, w & b
 model.load_state_dict(checkpoint["model_state_dict"])
-model.eval() # set to eval mode
+model.eval()
 
+total_recordings = 60
+recordings_complete = 0
+
+predicting = False
+state = "IDLE"
+
+sentence = []
+sequence = []
+
+sentence_text = ""
+predicted_word = ""
+confidence = 0.0
+
+# movement detection
+prev_hand_pos = None
+movement_threshold = 0.002
+
+# frame timing
+idle_frames = 0
+cooldown_frames = 0
+
+min_seq_len = 10
+max_seq_len = 100
+
+idle_threshold = 12
+cooldown_time = 25
+
+recording = False
+
+sequence_length = 40
+
+camera = cv2.VideoCapture(0)
 
 try:
-    # prepare data file to receive more data
-    with open(data.data_dir, "a", newline="") as file:
-        writer = csv.writer(file)
+    if not camera.isOpened(): # check if camera opened
+        print("\033[31m Failed to open camera \033[0m")
+        raise SystemExit # stops the program
 
-        camera = cv2.VideoCapture(0) # opens first available video source
+    with holistic_lm.HolisticLandmarker.create_from_options(holistic_lm.options) as landmarker:
+        while True:
 
-        if not camera.isOpened(): # check if camera opened
-            print("\033[31m Failed to open camera \033[0m")
-            raise SystemExit # stops the program
+            # capture a frame
+            captured, frame = camera.read()
 
-        # creates a new hand landmarker
-        with hand_lm.HandLandmarker.create_from_options(hand_lm.options) as landmarker:
-            while True: # repeatedly capture frames
+            # if failed to capture a frame 
+            if not captured:
+                print("\033[31m Failed to capture frame \033[0m")
+                break # if the frame failed to read then end the loop
 
-                # capture a frame
-                captured, frame = camera.read()
+            # flips image horizontally
+            frame = cv2.flip(frame, 1) 
 
-                # if failed to capture a frame 
-                if not captured:
-                    print("\033[31m Failed to capture frame \033[0m")
-                    break # if the frame failed to read then end the loop
+            # opencv uses bgr, mediapipe wants rgb
+            # convert the image from BGR to RBG
+            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            
+            # convert image into mediapipe image object
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB,
+                                data = np.ascontiguousarray(rgb_frame))
+            
+            # generate timestamp in milliseconds
+            timestamp_ms = time.monotonic_ns() // 1_000_000
+            
+            # detect hands and landmarks from the vide  o
+            results = landmarker.detect_for_video(mp_image, timestamp_ms)
+            frame_feats = body_feats.get_feats(results)
 
-                # flips image horizontally
-                frame = cv2.flip(frame, 1) 
+            # get hand coords
+            current_hand_pos = frame_feats[:126]
 
-                # opencv uses bgr, mediapipe wants rgb
-                # convert the image from BGR to RBG
-                rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            # check if hands are present
+            hands_visible = frame_feats[225] == 1 or frame_feats[226] == 1
 
-                # convert image into mediapipe image object
-                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB,
-                                    data = np.ascontiguousarray(rgb_frame))
+            movement = 0.0
 
-                # generate timestamp in milliseconds
-                timestamp_ms = time.monotonic_ns() // 1_000_000
+            # check how hands have changed from previous pos
+            if prev_hand_pos is not None and hands_visible:
+                movement = np.mean(np.abs(current_hand_pos - prev_hand_pos))
 
-                # detect hands and landmarks from the video
-                results = landmarker.detect_for_video(mp_image, timestamp_ms)
+            prev_hand_pos = current_hand_pos.copy()
 
-                predicted_letter = ""
-                confidence = None
+            moving = movement > movement_threshold
 
-                # if hands are detected
-                if results.hand_landmarks:
-                    hand = results.hand_landmarks[0]
+            if predicting:
+                if state == "IDLE":
+                    if moving and hands_visible:
+                        state = "RECORDING"
+                        sequence = [] 
 
-                    # get coordinates from wrist
-                    wrist_x = hand[0].x
-                    wrist_y = hand[0].y
-                    wrist_z = hand[0].z
+                        sequence.append(frame_feats)
+                        idle_frames = 0
 
-                    # flatten the landmarks
-                    flat_landmarks = []
+                        print("sign started")
+                elif state == "RECORDING":
+                    sequence.append(frame_feats)
 
-                    for lm in hand:
-                        flat_landmarks.extend([
-                            lm.x - wrist_x,
-                            lm.y - wrist_y,
-                            lm.z - wrist_z
-                        ])
+                    if moving:
+                        idle_frames = 0
+                    else:
+                        idle_frames += 1
 
-                    input_tensor = torch.tensor(
-                        flat_landmarks,
-                        dtype=torch.float32
-                    ).unsqueeze(0)
+                    if idle_frames >= idle_threshold:
+                        if min_seq_len <= len(sequence) <= max_seq_len:
+                            state = "PREDICTING"
+                            print("sign finished")
+                        else:
+                            state = "IDLE"
+                            sequence = []
+
+                    elif len(sequence) >= max_seq_len:
+                        state = "PREDICTING"
+
+                elif state == "PREDICTING":
+                    
+                    sequence_arr = np.array(sequence, dtype=np.float32)
+
+                    indices = np.linspace(0, len(sequence_arr) - 1, 40).astype(int)
+                    sequence_resized = sequence_arr[indices]
+
+                    input_tensor = torch.tensor(sequence_resized).unsqueeze(0)
 
                     with torch.no_grad():
                         outputs = model(input_tensor)
-
                         probabilities = torch.softmax(outputs, dim=1)
-                        predicted_index = probabilities.argmax(dim=1).item()
-                        predicted_letter = classes[predicted_index]
 
-                        confidence = probabilities[0, predicted_index].item()
-                    
-                    # for each landmark in the hand
-                    for hand_landmarks in results.hand_landmarks:
-                        # draw all 21 landmarks for each hand
-                        for landmark in hand_landmarks:
-                            height, width, _ = frame.shape
+                        top_probs, top_indices = torch.topk(probabilities, 3, dim=1)
 
-                            x = int(landmark.x * width)
-                            y = int(landmark.y * height)
+                        for i in range(3):
+                            word = classes[top_indices[0][i].item()]
+                            prob = top_probs[0][i].item()
 
-                            # create circle on the frame at the coordinates, color it
-                            cv2.circle(frame, (x,y), 5, (255,0,255), -1)
+                            print(f"{word}: {prob:.1%}")
 
-                        # draw connecting lines
-                        connections = (mp.tasks.vision.
-                                    HandLandmarksConnections.HAND_CONNECTIONS)
+                        confidence_tensor, predicted_idx = torch.max(probabilities, dim=1)
+                        predicted_word = classes[predicted_idx.item()]
+                        confidence = confidence_tensor.item()
+                        sentence.append(predicted_word)
+                        sentence_text = " ".join(sentence)
 
-                        for connection in connections:
-                            start = hand_landmarks[connection.start]
-                            end = hand_landmarks[connection.end]
+                    print(f"{predicted_word}: {confidence:.1%}")
 
-                            start_point = (int(start.x * width), int(start.y * height))
+                    state = "COOLDOWN"
+                    cooldown_frames = 0
 
-                            end_point = (int(end.x * width), int(end.y * height))
+                elif state == "COOLDOWN":
+                    cooldown_frames += 1
+                    if cooldown_frames >= cooldown_time:
+                        state = "IDLE"
+                        sequence = []
+                        idle_frames = 0
 
-                            cv2.line(frame, start_point, end_point, (255,0,0), 2)
+            # Display recording status
+            if recording:
+                display_text = f"Recording: {len(sequence)}/{sequence_length}"
+                color = (0, 0, 255)
+            elif predicting:
+                if state == "IDLE":
+                    display_text = "no sign"
+                elif state == "RECORDING":
+                    display_text = f"Recording sign: {len(sequence)}"
+                elif state == "PREDICTING":
+                    display_text = "Predicting sign.."
+                elif state == "COOLDOWN":
+                    display_text = f"{predicted_word}: {confidence:.1%}"
+                color = (255,255,0)
+            else:
+                display_text = "Press R to record | P to predict | X to exit"
+                color = (0, 255, 0)
 
-                if confidence is not None:
-                    text = (
-                        f'Letter: {predicted_letter} '
-                        f'{confidence * 100:.1f}%'
-                    )
-                else:
-                    text = ""
+            cv2.putText(
+                frame,
+                display_text,
+                (30, 50),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                color,
+                2
+            )
 
-                cv2.putText(
-                    frame,
-                    text,
-                    (300,90),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.8,
-                    (0,255,0),
-                    2
-                )
+            cv2.putText(
+                frame,
+                sentence_text,
+                (30, 100),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                color,
+                2
+            )
 
-                cv2.imshow("LiveWebcam", frame) # display the current frame
+            cv2.imshow("Live Webcam", frame)
 
-                key = cv2.waitKey(1)
-                label = None
+            key = cv2.waitKey(1) & 0xFF
 
-                if key == ord("x"):
-                    break # if user presses X then end loop
-                elif key == ord("q"): 
-                    # if there's no hand on the screen then there's
-                    # no data to process
-                    if not results.hand_landmarks:
-                        continue
-                    
-                    # use the first detected hand
-                    hand_landmarks = results.hand_landmarks[0]
-
-                    # get coordinates from wrist
-                    wrist_x = hand_landmarks[0].x
-                    wrist_y = hand_landmarks[0].y
-                    wrist_z = hand_landmarks[0].z
-
-                    # flatten the landmarks
-                    flat_landmarks = []
-
-                    for lm in hand_landmarks:
-                        flat_landmarks.extend([
-                            lm.x - wrist_x,
-                            lm.y - wrist_y,
-                            lm.z - wrist_z
-                        ])
-
-                    row = flat_landmarks + ["G"]
-
-                    # save row to csv
-                    writer.writerow(row)
-                    file.flush()
-                    
-                    data.counter += 1
-                    print(data.counter)
-
+            if key == ord("x"):
+                break
             
+            elif key == ord("r") and not recording and not predicting and recordings_complete == 0:
+                sequence = []
+                recording = True
+                print("recording started")
+                label = input("Enter the word signed: ").strip().upper()
 
+            elif key == ord("p") and not recording:
+                predicting = not predicting
+
+                sentence = []
+                sequence = []
+                state = "IDLE"
+
+                sentence_text = ""
+                predicted_word = ""
+                confidence = 0.0
+
+                idle_frames = 0
+                cooldown_frames = 0
+                prev_hand_pos = None
+
+                if predicting:
+                    print("P mode ON")
+                else:
+                    print("P mode OFF")
+
+            elif key == ord("c") and predicting:
+                sentence.clear()
+                sentence_text = ""
+            elif key == 8 and predicting: # backspace
+                if sentence:
+                    sentence.pop()
+                    sentence_text = " ".join(sentence)
+            elif key == 13 and predicting: # enter
+                print("final sentence:", sentence_text)
+            
+            if recording:
+
+                frame_feats = body_feats.get_feats(results)
+                sequence.append(frame_feats)
+            
+                if len(sequence) >= sequence_length:
+                    recording = False
+                    print("recording stop")
+            
+                    if label:
+                        save_dir = Path("data/words") / label
+                        save_dir.mkdir(parents=True, exist_ok=True)
+
+                        recording_id = 1
+
+                        while True:
+                            save_path = save_dir / f"recording_{recording_id:03d}.npy"
+
+                            if not save_path.exists():
+                                break
+
+                            recording_id += 1
+
+                        np.save(save_path, np.array(sequence, dtype=np.float32))
+
+                        recordings_complete += 1
+            
+                        print(f"Saved {save_path}")
+
+                    sequence = []
+
+                    if recordings_complete >= total_recordings:
+                        break
+                    else:
+                        recording = True
+    
 finally:
     # releases video capture, closes all opened windows
     camera.release()
