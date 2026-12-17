@@ -1,5 +1,7 @@
 import numpy as np
 
+# file used to normalize landmarks and get landmarked features from webcam
+
 def normalize_hand(landmarks):
     features = []
 

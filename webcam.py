@@ -6,6 +6,10 @@ import torch.nn as nn
 from pathlib import Path
 from collections import deque
 
+# Number of recordings saved to a file when recording data
+total_recordings = 1
+recordings_complete = 0
+
 class LSTM(nn.Module):
     def __init__(self, input_size, hidden_size, num_classes):
         super().__init__()
@@ -42,10 +46,6 @@ model = LSTM(
 
 model.load_state_dict(checkpoint["model_state_dict"])
 model.eval()
-
-# Number of recordings saved to a file when recording data
-total_recordings = 60 
-recordings_complete = 0
 
 predicting = False
 state = "IDLE"
